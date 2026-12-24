@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AR Duel</title>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#101c2c;color:#fff;font:600 18px system-ui,sans-serif;user-select:none;touch-action:manipulation}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:28px;background:#101c2c;z-index:3}
+h1{font-size:52px;font-style:italic}
+button,input{font:inherit;padding:16px;border-radius:10px;border:0;width:100%}
+button{background:#ffc629;color:#101c2c}
+button:disabled{opacity:.5}
+input{text-align:center;letter-spacing:8px}
+[hidden]{display:none!important}
+#hud{position:fixed;inset:0;z-index:2}
+.bars{display:flex;gap:16px;padding:calc(14px + env(safe-area-inset-top)) 14px 0;text-shadow:0 1px 3px #000}
+.bars div{flex:1}
+.bar{height:16px;background:#0008;border:2px solid #fff;margin-top:4px}
+.bar i{display:block;height:100%;width:100%;transition:width .2s}
+#me{background:#35d07f}#foe{background:#ff4d5a}
+#cross{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px;border:2px solid #fff;border-radius:50%}
+#cross:after{content:"";position:absolute;left:18px;top:18px;width:4px;height:4px;background:#ffc629}
+#msg{position:absolute;top:60%;width:100%;text-align:center;text-shadow:0 1px 4px #000}
+#fire{position:absolute;right:24px;bottom:calc(30px + env(safe-area-inset-bottom));width:110px;height:110px;border-radius:50%;background:#ff4d5a;color:#fff}
+#flash{position:fixed;inset:0;background:red;opacity:0;pointer-events:none;z-index:2}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div id="flash"></div>
+
+<div id="lobby" class="screen">
+  <h1>AR Duel</h1>
+  <button id="host">Create lobby</button>
+  <input id="code" inputmode="numeric" maxlength="4" placeholder="CODE" aria-label="Lobby code">
+  <button id="join">Join lobby</button>
+  <p id="status">Play in a clear space, away from roads and stairs.</p>
+</div>
+
+<div id="hud" hidden>
+  <div class="bars">
+    <div>You <span id="meN">100</span><div class="bar"><i id="me"></i></div></div>
+    <div>Enemy <span id="foeN">100</span><div class="bar"><i id="foe"></i></div></div>
+  </div>
+  <div id="cross"></div>
+  <p id="msg">Waiting for your friend…</p>
+  <button id="fire">FIRE</button>
+</div>
+
+<div id="end" class="screen" hidden>
+  <h1 id="result"></h1>
+  <button id="again">Play again</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let peer, conn, detector, hp = 100, foe = 100, ready = false, foeReady = false, over = false, last = 0;
+
+async function setup() {
+  $('status').textContent = 'Starting camera…';
+  if (!$('cam').srcObject) {
+    $('cam').srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } } });
+  }
+  if (!detector) {
+    $('status').textContent = 'Loading person detector (first time is slow)…';
+    const v = await import(CDN + '/vision_bundle.mjs');
+    detector = await v.ObjectDetector.createFromOptions(
+      await v.FilesetResolver.forVisionTasks(CDN + '/wasm'), {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite' },
+        runningMode: 'IMAGE', scoreThreshold: 0.4, categoryAllowlist: ['person'] });
+  }
+}
+
+function fail(text) {
+  $('status').textContent = text;
+  $('lobby').hidden = false; $('hud').hidden = true;
+  $('host').disabled = $('join').disabled = false;
+  if (peer) peer.destroy();
+  peer = conn = null;
+  foeReady = false; $('msg').textContent = 'Waiting for your friend…';
+}
+
+async function start(isHost) {
+  const typed = $('code').value.trim();
+  if (!isHost && !/^\d{4}$/.test(typed)) return $('status').textContent = 'Type the 4-digit code first.';
+  $('host').disabled = $('join').disabled = true;
+  try { await setup(); } catch (e) { return fail('Could not start: ' + e.message); }
+  const code = isHost ? String(Math.floor(1000 + Math.random() * 9000)) : typed;
+  peer = isHost ? new Peer('arduel-' + code) : new Peer();
+  peer.on('error', e => fail('Connection problem (' + e.type + '). Try again.'));
+  peer.on('open', () => {
+    if (isHost) {
+      $('status').textContent = 'Lobby code: ' + code + '. Tell your friend, and keep this open.';
+      peer.on('connection', c => conn ? c.close() : link(c));
+    } else {
+      $('status').textContent = 'Joining…';
+      link(peer.connect('arduel-' + code));
+    }
+  });
+}
+
+function link(c) {
+  conn = c;
+  c.on('open', () => {
+    $('lobby').hidden = true; $('hud').hidden = false;
+    reset(); ready = true; c.send({ t: 'ready' });
+  });
+  c.on('data', d => {
+    if (d.t === 'ready') { foeReady = true; $('msg').textContent = 'Fight!'; }
+    if (d.t === 'shot' && !over) {
+      hp = Math.max(0, hp - 10);
+      c.send({ t: 'hp', v: hp });
+      navigator.vibrate?.(200);
+      $('flash').animate([{ opacity: .6 }, { opacity: 0 }], 350);
+      draw(); if (!hp) finish('You lose');
+    }
+    if (d.t === 'hp') { foe = d.v; draw(); if (!foe) finish('You win!'); }
+    if (d.t === 'again') { reset(); foeReady = true; $('msg').textContent = 'Fight!'; }
+  });
+  c.on('close', () => { $('end').hidden = true; fail('Your friend left.'); });
+}
+
+function draw() {
+  $('me').style.width = hp + '%'; $('foe').style.width = foe + '%';
+  $('meN').textContent = hp; $('foeN').textContent = foe;
+}
+function reset() { hp = foe = 100; over = false; $('end').hidden = true; draw(); }
+function finish(text) { over = true; $('result').textContent = text; $('end').hidden = false; }
+
+function fire() {
+  if (!conn || !ready || !foeReady || over || Date.now() - last < 600) return;
+  last = Date.now();
+  navigator.vibrate?.(40);
+  const v = $('cam'), x = v.videoWidth / 2, y = v.videoHeight / 2;
+  const hit = detector.detect(v).detections.some(d => {
+    const b = d.boundingBox, edge = b.width * 0.15;
+    return x > b.originX + edge && x < b.originX + b.width - edge && y > b.originY && y < b.originY + b.height;
+  });
+  $('msg').textContent = hit ? 'Hit!' : 'Missed';
+  if (hit) conn.send({ t: 'shot' });
+}
+
+$('host').onclick = () => start(true);
+$('join').onclick = () => start(false);
+$('fire').onpointerdown = fire;
+$('again').onclick = () => { reset(); conn.send({ t: 'again' }); $('msg').textContent = 'Fight!'; };
+
+let held = false;
+(function pad() {
+  const g = [...(navigator.getGamepads?.() || [])].find(Boolean);
+  const down = !!(g && (g.buttons[7]?.pressed || g.buttons[0]?.pressed));
+  if (down && !held) fire();
+  held = down;
+  requestAnimationFrame(pad);
+})();
+</script>
+</body>
+</html>
